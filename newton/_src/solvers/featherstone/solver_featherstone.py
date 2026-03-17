@@ -140,6 +140,8 @@ class SolverFeatherstone(SolverBase):
 
         self._step = 0
         self._mass_matrix_dirty = False
+        self._step_graph = None
+        self._step_graph_key = None
 
         self._update_kinematic_state()
 
@@ -357,6 +359,34 @@ class SolverFeatherstone(SolverBase):
         if control is None:
             control = model.control(clone_variables=False)
 
+        # CUDA graph replay for the full step
+        if not requires_grad and not self.use_tile_gemm and model.device.is_cuda:
+            graph_key = (id(state_in), id(state_out), id(control), id(contacts))
+            if self._step_graph is not None and self._step_graph_key == graph_key:
+                wp.capture_launch(self._step_graph)
+                self._step += 1
+                return
+            if self._step >= 1 and self._step_graph_key == graph_key:
+                try:
+                    wp.capture_begin(device=model.device)
+                    try:
+                        self._step_body(state_in, state_out, control, contacts, dt, state_aug)
+                        self._step_graph = wp.capture_end(device=model.device)
+                    except Exception:
+                        wp.capture_end(device=model.device)
+                        self._step_graph = None
+                except Exception:
+                    self._step_graph = None
+                if self._step_graph is not None:
+                    self._step += 1
+                    return
+            self._step_graph_key = graph_key
+
+        self._step_body(state_in, state_out, control, contacts, dt, state_aug)
+        self._step += 1
+
+    def _step_body(self, state_in, state_out, control, contacts, dt, state_aug):
+        model = self.model
         with wp.ScopedTimer("simulate", False):
             particle_f = None
             body_f = None
@@ -768,5 +798,3 @@ class SolverFeatherstone(SolverBase):
                 eval_fk_with_velocity_conversion(model, state_out.joint_q, state_out.joint_qd, state_out)
 
             self.integrate_particles(model, state_in, state_out, dt)
-
-            self._step += 1
