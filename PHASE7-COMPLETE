@@ -1,0 +1,9 @@
+Phase 7 complete.
+
+Merged: 1 experiment
+- XPBD CUDA graph capture: 1.33ms → 0.43ms (-68%)
+
+Skipped: 9 experiments (all below 1% threshold or blocked)
+
+Cumulative: Style3D 97.6%, VBD 78.4%, XPBD 76.6%, IK 79.4%, import 72.5%
+All Newton solvers now support CUDA graph capture.
