@@ -1385,9 +1385,19 @@ class SolverVBD(SolverBase):
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid_history)
         self._initialize_particles(state_in, state_out, dt)
 
+        # Cache contact counts on host to skip empty-contact kernel launches
+        has_soft_contacts = False
+        has_rigid_contacts = False
+        if contacts is not None:
+            if contacts.soft_contact_max > 0:
+                has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
+            if contacts.rigid_contact_max > 0:
+                has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
+        effective_contacts = contacts if (has_soft_contacts or has_rigid_contacts) else None
+
         for iter_num in range(self.iterations):
-            self._solve_rigid_body_iteration(state_in, state_out, control, contacts, dt)
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, iter_num)
+            self._solve_rigid_body_iteration(state_in, state_out, control, effective_contacts, dt)
+            self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
 
         self._finalize_rigid_bodies(state_out, dt)
         self._finalize_particles(state_out, dt)
@@ -1895,7 +1905,9 @@ class SolverVBD(SolverBase):
                     ],
                     device=self.device,
                 )
-            self._penetration_free_truncation(state_in.particle_q)
+
+        # Apply penetration-free truncation once after all color groups
+        self._penetration_free_truncation(state_in.particle_q)
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 
