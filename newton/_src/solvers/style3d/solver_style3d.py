@@ -383,7 +383,12 @@ class SolverStyle3D(SolverBase):
             and not self.enable_mouse_dragging
         )
 
-        if can_graph:
+        # When an outer CUDA graph capture is already in progress (e.g.
+        # from the example-level ScopedCapture), skip our own internal
+        # capture -- the kernels will be recorded by the outer graph.
+        outer_capturing = can_graph and self.device.stream.is_capturing
+
+        if can_graph and not outer_capturing:
             cur_ptrs = (id(state_in.particle_q), id(state_out.particle_q))
             if self._nonlinear_graph is not None and self._graph_state_ptrs == cur_ptrs:
                 wp.capture_launch(self._nonlinear_graph)
@@ -404,7 +409,10 @@ class SolverStyle3D(SolverBase):
                     self._graph_state_ptrs = None
                     self._run_nonlinear_loop(state_in, state_out, contacts, dt)
         else:
-            self._run_nonlinear_loop(state_in, state_out, contacts, dt)
+            self._run_nonlinear_loop(
+                state_in, state_out, contacts, dt,
+                use_pcg_graph=not outer_capturing,
+            )
 
         if self.collision is not None:
             self.collision.frame_end(state_out.particle_q, state_out.particle_qd, dt)

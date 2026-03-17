@@ -1366,6 +1366,12 @@ class SolverVBD(SolverBase):
             and self.particle_collision_detection_interval == 0
         )
 
+        # When an outer CUDA graph capture is already in progress (e.g.
+        # from the example-level ScopedCapture), skip our own internal
+        # capture -- the kernels will be recorded by the outer graph.
+        if can_graph and self.device.stream.is_capturing:
+            can_graph = False
+
         if not can_graph:
             for iter_num in range(self.iterations):
                 self._solve_rigid_body_iteration(state_in, state_out, control, effective_contacts, dt)
@@ -1463,14 +1469,21 @@ class SolverVBD(SolverBase):
         self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid_history)
         self._initialize_particles(state_in, state_out, dt)
 
-        # Cache contact counts on host to skip empty-contact kernel launches
+        # Determine contact availability. On CUDA (graph-capture path), skip
+        # the GPU->CPU sync (.numpy()) and always include contact kernels --
+        # they guard internally (if tid >= count[0]: return) so launching
+        # with zero contacts is safe.
         has_soft_contacts = False
         has_rigid_contacts = False
         if contacts is not None:
-            if contacts.soft_contact_max > 0:
-                has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
-            if contacts.rigid_contact_max > 0:
-                has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
+            if self.device.is_cuda:
+                has_soft_contacts = contacts.soft_contact_max > 0
+                has_rigid_contacts = contacts.rigid_contact_max > 0
+            else:
+                if contacts.soft_contact_max > 0:
+                    has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
+                if contacts.rigid_contact_max > 0:
+                    has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
         effective_contacts = contacts if (has_soft_contacts or has_rigid_contacts) else None
 
         self._run_iterations(state_in, state_out, control, effective_contacts, dt)

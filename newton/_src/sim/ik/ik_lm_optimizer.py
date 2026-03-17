@@ -488,8 +488,11 @@ class IKOptimizerLM:
         if iterations <= 1:
             return
 
-        # Capture iterations 1+ as a CUDA graph (same kernel sequence each time)
-        if self.device.is_cuda and not hasattr(self, "_iter_graph"):
+        # Capture iterations 1+ as a CUDA graph (same kernel sequence each time).
+        # Skip internal capture when an outer graph capture is already in
+        # progress -- the kernels will be recorded by the outer graph.
+        outer_capturing = self.device.is_cuda and self.device.stream.is_capturing
+        if self.device.is_cuda and not outer_capturing and not hasattr(self, "_iter_graph"):
             wp.capture_begin(device=self.device)
             try:
                 self._step(joint_q, step_size=step_size, iteration=1)
@@ -498,7 +501,7 @@ class IKOptimizerLM:
                 wp.capture_end(device=self.device)
                 self._iter_graph = None
 
-        if self.device.is_cuda and self._iter_graph is not None:
+        if self.device.is_cuda and not outer_capturing and self._iter_graph is not None:
             for _ in range(iterations - 1):
                 wp.capture_launch(self._iter_graph)
         else:
