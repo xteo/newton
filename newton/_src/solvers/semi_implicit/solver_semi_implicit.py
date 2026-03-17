@@ -102,6 +102,9 @@ class SolverSemiImplicit(SolverBase):
         self.joint_attach_ke = joint_attach_ke
         self.joint_attach_kd = joint_attach_kd
         self.enable_tri_contact = enable_tri_contact
+        self._step_graph = None
+        self._step_graph_key = None
+        self._step_call_count = 0
 
     @override
     def step(
@@ -130,6 +133,32 @@ class SolverSemiImplicit(SolverBase):
             for simulations involving particle collisions.
             To disable it, set :attr:`newton.Model.particle_grid` to `None` prior to calling :meth:`step`.
         """
+        # CUDA graph replay for the full step (no bodies = no clone = capturable)
+        if not state_in.requires_grad and self.model.device.is_cuda and not state_in.body_count:
+            graph_key = (id(state_in), id(state_out), id(control), id(contacts))
+            if self._step_graph is not None and self._step_graph_key == graph_key:
+                wp.capture_launch(self._step_graph)
+                return
+            if self._step_call_count >= 1 and self._step_graph_key == graph_key:
+                try:
+                    wp.capture_begin(device=self.model.device)
+                    try:
+                        self._step_body(state_in, state_out, control, contacts, dt)
+                        self._step_graph = wp.capture_end(device=self.model.device)
+                    except Exception:
+                        wp.capture_end(device=self.model.device)
+                        self._step_graph = None
+                except Exception:
+                    self._step_graph = None
+                if self._step_graph is not None:
+                    self._step_call_count += 1
+                    return
+            self._step_graph_key = graph_key
+            self._step_call_count += 1
+
+        self._step_body(state_in, state_out, control, contacts, dt)
+
+    def _step_body(self, state_in, state_out, control, contacts, dt):
         with wp.ScopedTimer("simulate", False):
             particle_f = None
             body_f = None
