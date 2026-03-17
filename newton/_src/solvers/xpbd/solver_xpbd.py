@@ -118,6 +118,11 @@ class SolverXPBD(SolverBase):
         self._particle_delta_counter = 0
         self._body_delta_counter = 0
 
+        # CUDA graph capture state
+        self._step_graph = None
+        self._step_graph_key = None
+        self._step_call_count = 0
+
         # Pre-allocated buffers to avoid per-step allocations
         if model.particle_count:
             self._particle_q_init = wp.zeros_like(model.particle_q)
@@ -263,6 +268,36 @@ class SolverXPBD(SolverBase):
     @override
     def step(self, state_in: State, state_out: State, control: Control, contacts: Contacts, dt: float) -> None:
         requires_grad = state_in.requires_grad
+        model = self.model
+
+        # CUDA graph replay for the full step
+        if not requires_grad and model.device.is_cuda and not self.enable_restitution:
+            graph_key = (id(state_in), id(state_out), id(control), id(contacts))
+            if self._step_graph is not None and self._step_graph_key == graph_key:
+                wp.capture_launch(self._step_graph)
+                self._step_call_count += 1
+                return
+            if self._step_call_count >= 1 and self._step_graph_key == graph_key:
+                try:
+                    wp.capture_begin(device=model.device)
+                    try:
+                        self._step_body(state_in, state_out, control, contacts, dt)
+                        self._step_graph = wp.capture_end(device=model.device)
+                    except Exception:
+                        wp.capture_end(device=model.device)
+                        self._step_graph = None
+                except Exception:
+                    self._step_graph = None
+                if self._step_graph is not None:
+                    self._step_call_count += 1
+                    return
+            self._step_graph_key = graph_key
+
+        self._step_body(state_in, state_out, control, contacts, dt)
+        self._step_call_count += 1
+
+    def _step_body(self, state_in: State, state_out: State, control: Control, contacts: Contacts, dt: float) -> None:
+        requires_grad = state_in.requires_grad
         self._particle_delta_counter = 0
         self._body_delta_counter = 0
 
@@ -280,14 +315,20 @@ class SolverXPBD(SolverBase):
 
         rigid_contact_inv_weight = None
 
-        # Cache contact counts on host to skip empty-contact kernel launches
+        # Determine contact availability. On CUDA (graph-capture path), skip the
+        # GPU→CPU sync and always include contact kernels — they guard internally
+        # (if tid >= count: return) so launching with zero contacts is safe.
         has_soft_contacts = False
         has_rigid_contacts = False
         if contacts:
-            if contacts.soft_contact_max > 0:
-                has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
-            if contacts.rigid_contact_max > 0:
-                has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
+            if model.device.is_cuda and not requires_grad:
+                has_soft_contacts = contacts.soft_contact_max > 0
+                has_rigid_contacts = contacts.rigid_contact_max > 0
+            else:
+                if contacts.soft_contact_max > 0:
+                    has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
+                if contacts.rigid_contact_max > 0:
+                    has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
             if self.rigid_contact_con_weighting and model.body_count:
                 rigid_contact_inv_weight = self._rigid_contact_inv_weight
             rigid_contact_inv_weight_init = None
