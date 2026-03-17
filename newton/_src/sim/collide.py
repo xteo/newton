@@ -631,6 +631,11 @@ class CollisionPipeline:
         self._soft_contact_max = soft_contact_max
         self.requires_grad = requires_grad
 
+        # CUDA graph capture state for collide()
+        self._collide_graph = None
+        self._collide_graph_key = None
+        self._collide_warmup_done = False
+
     @property
     def rigid_contact_max(self) -> int:
         """Maximum rigid contact buffer capacity used by this pipeline."""
@@ -691,7 +696,38 @@ class CollisionPipeline:
             soft_contact_margin: Margin for soft contact generation. If None, uses the value from construction.
 
         """
+        # CUDA graph replay for collision detection
+        can_graph = (
+            self.device.is_cuda
+            and wp.is_mempool_enabled(self.device)
+            and not self.requires_grad
+            and soft_contact_margin is None
+        )
+        if can_graph:
+            graph_key = (id(state.body_q), id(state.particle_q), id(contacts))
+            if self._collide_graph is not None and self._collide_graph_key == graph_key:
+                wp.capture_launch(self._collide_graph)
+                return
+            if self._collide_warmup_done and self._collide_graph_key == graph_key:
+                try:
+                    wp.capture_begin(device=self.device)
+                    try:
+                        self._collide_body(state, contacts, soft_contact_margin)
+                        self._collide_graph = wp.capture_end(device=self.device)
+                    except Exception:
+                        wp.capture_end(device=self.device)
+                        self._collide_graph = None
+                except Exception:
+                    self._collide_graph = None
+                if self._collide_graph is not None:
+                    return
+            self._collide_graph_key = graph_key
+            self._collide_warmup_done = True
 
+        self._collide_body(state, contacts, soft_contact_margin)
+
+    def _collide_body(self, state, contacts, soft_contact_margin):
+        """Internal collision detection body (graph-capturable)."""
         contacts.clear()
         # TODO: validate contacts dimensions & compatibility
 
