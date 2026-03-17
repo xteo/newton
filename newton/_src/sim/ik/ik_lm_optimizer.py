@@ -47,24 +47,14 @@ class BatchCtx:
 
 
 @wp.kernel
-def _accept_reject(
+def _accept_and_update_lm_state(
     cost_curr: wp.array1d(dtype=wp.float32),
     cost_prop: wp.array1d(dtype=wp.float32),
     pred_red: wp.array1d(dtype=wp.float32),
     rho_min: float,
-    accept: wp.array1d(dtype=wp.int32),
-):
-    row = wp.tid()
-    rho = (cost_curr[row] - cost_prop[row]) / (pred_red[row] + 1.0e-8)
-    accept[row] = wp.int32(1) if rho >= rho_min else wp.int32(0)
-
-
-@wp.kernel
-def _update_lm_state(
     joint_q_proposed: wp.array2d(dtype=wp.float32),
     residuals_proposed: wp.array2d(dtype=wp.float32),
     costs_proposed: wp.array1d(dtype=wp.float32),
-    accept_flags: wp.array1d(dtype=wp.int32),
     n_coords: int,
     num_residuals: int,
     lambda_factor: float,
@@ -76,8 +66,10 @@ def _update_lm_state(
     lambda_values: wp.array1d(dtype=wp.float32),
 ):
     row = wp.tid()
+    rho = (cost_curr[row] - cost_prop[row]) / (pred_red[row] + 1.0e-8)
+    accepted = rho >= rho_min
 
-    if accept_flags[row] == 1:
+    if accepted:
         for i in range(n_coords):
             joint_q_current[row, i] = joint_q_proposed[row, i]
         for i in range(num_residuals):
@@ -257,7 +249,7 @@ class IKOptimizerLM:
         self.costs = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
         self.costs_proposed = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
         self.lambda_values = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
-        self.accept_flags = wp.zeros(self.n_batch, dtype=wp.int32, device=device)
+
         self.pred_reduction = wp.zeros(self.n_batch, dtype=wp.float32, device=device)
 
         self.problem_idx_identity = wp.array(np.arange(self.n_batch, dtype=np.int32), dtype=wp.int32, device=device)
@@ -583,21 +575,16 @@ class IKOptimizerLM:
         )
 
         wp.launch(
-            _accept_reject,
-            dim=self.n_batch,
-            inputs=[self.costs, self.costs_proposed, self.pred_reduction, self.rho_min],
-            outputs=[self.accept_flags],
-            device=self.device,
-        )
-
-        wp.launch(
-            _update_lm_state,
+            _accept_and_update_lm_state,
             dim=self.n_batch,
             inputs=[
+                self.costs,
+                self.costs_proposed,
+                self.pred_reduction,
+                self.rho_min,
                 self.joint_q_proposed,
                 self.residuals_proposed,
                 self.costs_proposed,
-                self.accept_flags,
                 self.n_coords,
                 self.n_residuals,
                 self.lambda_factor,
@@ -610,7 +597,6 @@ class IKOptimizerLM:
 
     def reset(self):
         self.lambda_values.zero_()
-        self.accept_flags.zero_()
 
     def compute_costs(self, joint_q):
         self._compute_residuals(joint_q)
