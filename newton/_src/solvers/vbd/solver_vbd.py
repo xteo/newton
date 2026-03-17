@@ -443,7 +443,7 @@ class SolverVBD(SolverBase):
 
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
         self.particle_displacements = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
-        self.truncation_ts = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+        self.truncation_ts = wp.ones(self.model.particle_count, dtype=float, device=self.device)
 
     def _init_rigid_system(
         self,
@@ -1398,7 +1398,7 @@ class SolverVBD(SolverBase):
 
         """
         if not self.particle_enable_self_contact:
-            self.truncation_ts.fill_(1.0)
+            # truncation_ts is kept at 1.0 by apply_truncation_ts (reset-after-read)
             wp.launch(
                 kernel=apply_truncation_ts,
                 dim=self.model.particle_count,
@@ -1416,8 +1416,7 @@ class SolverVBD(SolverBase):
             )
 
         else:
-            ##  parallel by collision and atomic operation
-            self.truncation_ts.fill_(1.0)
+            # truncation_ts is kept at 1.0 by apply_truncation_ts (reset-after-read)
             wp.launch(
                 kernel=apply_planar_truncation_parallel_by_collision,
                 inputs=[
@@ -1744,9 +1743,8 @@ class SolverVBD(SolverBase):
             ):
                 self._collision_detection_penetration_free(state_in)
 
-        # Zero out forces and hessians
-        self.particle_forces.zero_()
-        self.particle_hessians.zero_()
+        # Forces and hessians are reset per-particle inside solve_elasticity/_tile
+        # after each color's solve, so no explicit zero_() is needed.
 
         # Iterate over color groups
         for color in range(len(self.model.particle_color_groups)):

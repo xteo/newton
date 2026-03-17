@@ -2896,6 +2896,8 @@ def apply_truncation_ts(
 ):
     i = wp.tid()
     t = truncation_ts[i]
+    # Reset truncation_ts to 1.0 so the next caller can skip the fill_(1.0) memset
+    truncation_ts[i] = 1.0
     particle_displacement = displacement_in[i] * t
 
     # Nuts-saving truncation: clamp displacement magnitude to max_displacement
@@ -3013,6 +3015,9 @@ def solve_elasticity_tile(
     if not particle_flags[particle_index] & ParticleFlags.ACTIVE or mass[particle_index] == 0:
         if thread_idx == 0:
             particle_displacements[particle_index] = wp.vec3(0.0)
+            # Reset for next color even when inactive
+            particle_forces[particle_index] = wp.vec3(0.0)
+            particle_hessians[particle_index] = wp.mat33(0.0)
         return
 
     dt_sqr_reciprocal = 1.0 / (dt * dt)
@@ -3129,17 +3134,24 @@ def solve_elasticity_tile(
     h_total = wp.tile_reduce(wp.add, h_tile)[0]
 
     if thread_idx == 0:
+        contact_hessian = particle_hessians[particle_index]
+        contact_force = particle_forces[particle_index]
+        # Reset accumulated contact forces/hessians so the next color can
+        # accumulate fresh values without a separate zero_() memset.
+        particle_forces[particle_index] = wp.vec3(0.0)
+        particle_hessians[particle_index] = wp.mat33(0.0)
+
         h_total = (
             h_total
             + mass[particle_index] * dt_sqr_reciprocal * wp.identity(n=3, dtype=float)
-            + particle_hessians[particle_index]
+            + contact_hessian
         )
         if abs(wp.determinant(h_total)) > 1e-8:
             h_inv = wp.inverse(h_total)
             f_total = (
                 f_total
                 + mass[particle_index] * (inertia[particle_index] - pos[particle_index]) * (dt_sqr_reciprocal)
-                + particle_forces[particle_index]
+                + contact_force
             )
             particle_displacements[particle_index] = particle_displacements[particle_index] + h_inv * f_total
 
@@ -3176,6 +3188,9 @@ def solve_elasticity(
 
     if not particle_flags[particle_index] & ParticleFlags.ACTIVE or mass[particle_index] == 0:
         particle_displacements[particle_index] = wp.vec3(0.0)
+        # Reset for next color even when inactive
+        particle_forces[particle_index] = wp.vec3(0.0)
+        particle_hessians[particle_index] = wp.mat33(0.0)
         return
 
     dt_sqr_reciprocal = 1.0 / (dt * dt)
@@ -3277,8 +3292,15 @@ def solve_elasticity(
         )
 
     # fmt: on
-    h = h + particle_hessians[particle_index]
-    f = f + particle_forces[particle_index]
+    contact_hessian = particle_hessians[particle_index]
+    contact_force = particle_forces[particle_index]
+    # Reset accumulated contact forces/hessians so the next color can
+    # accumulate fresh values without a separate zero_() memset.
+    particle_forces[particle_index] = wp.vec3(0.0)
+    particle_hessians[particle_index] = wp.mat33(0.0)
+
+    h = h + contact_hessian
+    f = f + contact_force
 
     if abs(wp.determinant(h)) > 1e-8:
         h_inv = wp.inverse(h)
