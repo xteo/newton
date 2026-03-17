@@ -280,7 +280,14 @@ class SolverXPBD(SolverBase):
 
         rigid_contact_inv_weight = None
 
+        # Cache contact counts on host to skip empty-contact kernel launches
+        has_soft_contacts = False
+        has_rigid_contacts = False
         if contacts:
+            if contacts.soft_contact_max > 0:
+                has_soft_contacts = int(contacts.soft_contact_count.numpy()[0]) > 0
+            if contacts.rigid_contact_max > 0:
+                has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
             if self.rigid_contact_con_weighting and model.body_count:
                 rigid_contact_inv_weight = self._rigid_contact_inv_weight
             rigid_contact_inv_weight_init = None
@@ -377,7 +384,7 @@ class SolverXPBD(SolverBase):
                             particle_deltas.zero_()
 
                         # particle-rigid body contacts (besides ground plane)
-                        if model.shape_count:
+                        if model.shape_count and has_soft_contacts:
                             wp.launch(
                                 kernel=solve_particle_shape_contacts,
                                 dim=contacts.soft_contact_max,
