@@ -118,21 +118,6 @@ class SolverXPBD(SolverBase):
         self._particle_delta_counter = 0
         self._body_delta_counter = 0
 
-        # Pre-allocated buffers
-        if model.particle_count:
-            self._particle_q_init = wp.zeros_like(model.particle_q)
-            self._particle_qd_init = wp.zeros_like(model.particle_qd)
-            self._particle_deltas = wp.zeros(model.particle_count, dtype=wp.vec6, device=model.device)
-        if model.body_count:
-            self._body_deltas = wp.zeros(model.body_count, dtype=wp.vec6, device=model.device)
-            self._body_q_init = wp.zeros_like(model.body_q)
-            self._body_qd_init = wp.zeros_like(model.body_qd)
-            self._body_f_tmp = wp.zeros_like(model.body_f)
-        if model.spring_count:
-            self._spring_constraint_lambdas = wp.zeros_like(model.spring_rest_length)
-        if model.edge_count:
-            self._edge_constraint_lambdas = wp.zeros_like(model.edge_rest_angle)
-
         if model.particle_count > 1 and model.particle_grid is not None:
             # reserve space for the particle hash grid
             with wp.ScopedDevice(model.device):
@@ -289,12 +274,10 @@ class SolverXPBD(SolverBase):
                 particle_q = state_out.particle_q
                 particle_qd = state_out.particle_qd
 
-                self._particle_q_init.assign(state_in.particle_q)
-                self.particle_q_init = self._particle_q_init
+                self.particle_q_init = wp.clone(state_in.particle_q)
                 if self.enable_restitution:
-                    self._particle_qd_init.assign(state_in.particle_qd)
-                    self.particle_qd_init = self._particle_qd_init
-                particle_deltas = self._particle_deltas
+                    self.particle_qd_init = wp.clone(state_in.particle_qd)
+                particle_deltas = wp.empty_like(state_out.particle_qd)
 
                 self.integrate_particles(model, state_in, state_out, dt)
 
@@ -310,18 +293,15 @@ class SolverXPBD(SolverBase):
                 body_qd = state_out.body_qd
 
                 if self.compute_body_velocity_from_position_delta or self.enable_restitution:
-                    self._body_q_init.assign(state_in.body_q)
-                    body_q_init = self._body_q_init
-                    self._body_qd_init.assign(state_in.body_qd)
-                    body_qd_init = self._body_qd_init
+                    body_q_init = wp.clone(state_in.body_q)
+                    body_qd_init = wp.clone(state_in.body_qd)
 
-                body_deltas = self._body_deltas
+                body_deltas = wp.empty_like(state_out.body_qd)
 
                 body_f_tmp = state_in.body_f
                 if model.joint_count:
                     # Avoid accumulating joint_f into the persistent state body_f buffer.
-                    self._body_f_tmp.assign(state_in.body_f)
-                    body_f_tmp = self._body_f_tmp
+                    body_f_tmp = wp.clone(state_in.body_f)
                     wp.launch(
                         kernel=apply_joint_forces,
                         dim=model.joint_count,
@@ -353,10 +333,10 @@ class SolverXPBD(SolverBase):
 
             spring_constraint_lambdas = None
             if model.spring_count:
-                spring_constraint_lambdas = self._spring_constraint_lambdas
+                spring_constraint_lambdas = wp.empty_like(model.spring_rest_length)
             edge_constraint_lambdas = None
             if model.edge_count:
-                edge_constraint_lambdas = self._edge_constraint_lambdas
+                edge_constraint_lambdas = wp.empty_like(model.edge_rest_angle)
 
             for i in range(self.iterations):
                 with wp.ScopedTimer(f"iteration_{i}", False):

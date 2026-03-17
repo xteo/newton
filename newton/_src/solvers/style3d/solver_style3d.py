@@ -163,10 +163,6 @@ class SolverStyle3D(SolverBase):
         self.drag_index = wp.array([-1], dtype=int, device=self.device)
         self.drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
 
-        # CUDA graph cache for full-step capture
-        self._step_graphs: dict = {}
-        self._step_graph_warmup: set = set()
-
     @override
     def step(self, state_in: State, state_out: State, control: Control, contacts: Contacts, dt: float) -> None:
         """Advance the Style3D solver by one time step.
@@ -186,30 +182,6 @@ class SolverStyle3D(SolverBase):
         if self.collision is not None:
             self.collision.frame_begin(state_in.particle_q, state_in.particle_qd, dt)
 
-        # Full-step CUDA graph capture
-        if self.device.is_cuda and not self.enable_mouse_dragging:
-            gk = (state_in.particle_q.ptr, state_out.particle_q.ptr)
-            g = self._step_graphs.get(gk)
-            if g is not None:
-                wp.capture_launch(g)
-                return
-            if gk in self._step_graph_warmup:
-                self.linear_solver._graphs_disabled = True
-                wp.capture_begin(device=self.device)
-                try:
-                    self._step_core(state_in, state_out, control, contacts, dt)
-                    self._step_graphs[gk] = wp.capture_end(device=self.device)
-                except Exception:
-                    wp.capture_end(device=self.device)
-                    self.linear_solver._graphs_disabled = False
-                    raise
-                self.linear_solver._graphs_disabled = False
-                return
-            self._step_graph_warmup.add(gk)
-
-        self._step_core(state_in, state_out, control, contacts, dt)
-
-    def _step_core(self, state_in, state_out, control, contacts, dt):
         wp.launch(
             kernel=init_step_kernel,
             dim=self.model.particle_count,
