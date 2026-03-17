@@ -95,7 +95,20 @@ __all__ += [
 # ==================================================================================
 # submodule APIs
 # ==================================================================================
-from . import geometry, ik, math, selection, sensors, solvers, usd, utils, viewer  # noqa: E402
+from . import geometry, ik, math, solvers, utils  # noqa: E402
+
+# Lazy-load submodules not needed for core simulation
+_LAZY_SUBMODULES = {"selection", "sensors", "usd", "viewer"}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_SUBMODULES:
+        import importlib  # noqa: PLC0415
+
+        module = importlib.import_module(f".\{name}", __name__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ += [
     "geometry",

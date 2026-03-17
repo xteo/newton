@@ -255,7 +255,9 @@ def nonlinear_step_kernel(
     dx: wp.array(dtype=wp.vec3),
 ):
     tid = wp.tid()
-    x_out[tid] = x_in[tid] + dx[tid]
+    new_x = x_in[tid] + dx[tid]
+    x_out[tid] = new_x
+    x_in[tid] = new_x
     dx[tid] = wp.vec3(0.0)
 
 

@@ -359,8 +359,6 @@ class SolverStyle3D(SolverBase):
                 device=self.device,
             )
 
-            state_in.particle_q.assign(state_out.particle_q)
-
         wp.launch(
             kernel=update_velocity,
             dim=self.model.particle_count,
