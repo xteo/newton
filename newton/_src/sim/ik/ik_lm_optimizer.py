@@ -580,13 +580,13 @@ class IKOptimizerLM:
 
         self._jacobian_at(ctx_curr)
 
-        residuals_flat = ctx_curr.residuals.flatten()
-        residuals_3d_flat = self.residuals_3d.flatten()
-        wp.copy(residuals_3d_flat, residuals_flat)
+        # Reshape residuals to 3D view instead of copying
+        residuals_3d_view = ctx_curr.residuals.reshape((self.n_batch, self.n_residuals, 1))
+
 
         self.dq_dof.zero_()
         self._solve_tiled(
-            ctx_curr.jacobian_out, self.residuals_3d, self.lambda_values, self.dq_dof, self.pred_reduction
+            ctx_curr.jacobian_out, residuals_3d_view, self.lambda_values, self.dq_dof, self.pred_reduction
         )
 
         self._integrate_dq(
