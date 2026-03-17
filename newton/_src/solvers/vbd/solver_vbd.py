@@ -292,6 +292,11 @@ class SolverVBD(SolverBase):
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
 
+        # CUDA graph caching for iteration loops
+        self._iter_graph_even = None  # graph for even iterations (with self-contact)
+        self._iter_graph_odd = None   # graph for odd iterations (without self-contact)
+        self._iter_graph_key = None   # (state_in_id, contacts_id, has_soft, has_rigid) for invalidation
+
         # Rigid integration mode: when True, rigid bodies are integrated by an external
         # solver (one-way coupling). SolverVBD will not move rigid bodies, but can still
         # participate in particle-rigid interaction on the particle side.
@@ -1346,6 +1351,79 @@ class SolverVBD(SolverBase):
         """
         self.update_rigid_history = update
 
+    def _run_iterations(self, state_in, state_out, control, effective_contacts, dt):
+        """Run VBD iterations, using CUDA graph capture when possible."""
+        model = self.model
+
+        # Check if we can use CUDA graphs:
+        # - Must be on CUDA device
+        # - Must have particles (no rigid body iteration needed for cloth)
+        # - No collision detection during iterations 1+ (interval=0 means only iter 0)
+        can_graph = (
+            model.device.is_cuda
+            and model.particle_count > 0
+            and model.body_count == 0  # no rigid body iteration
+            and self.particle_collision_detection_interval == 0
+        )
+
+        if not can_graph:
+            for iter_num in range(self.iterations):
+                self._solve_rigid_body_iteration(state_in, state_out, control, effective_contacts, dt)
+                self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
+            return
+
+        # Check if cached graphs are valid (same state/contact pointers)
+        graph_key = (
+            id(state_in),
+            id(effective_contacts),
+            effective_contacts is not None,
+        )
+
+        if self._iter_graph_key != graph_key:
+            self._iter_graph_even = None
+            self._iter_graph_odd = None
+            self._iter_graph_key = graph_key
+
+        # Iteration 0: always direct (has collision detection)
+        self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, 0)
+
+        # Iterations 1+: try graph capture/replay
+        for iter_num in range(1, self.iterations):
+            is_even = (iter_num % 2 == 0)
+
+            if is_even:
+                if self._iter_graph_even is not None:
+                    wp.capture_launch(self._iter_graph_even)
+                    continue
+            else:
+                if self._iter_graph_odd is not None:
+                    wp.capture_launch(self._iter_graph_odd)
+                    continue
+
+            # Capture on first encounter of this pattern
+            try:
+                wp.capture_begin(device=model.device)
+                try:
+                    self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
+                    graph = wp.capture_end(device=model.device)
+                except Exception:
+                    wp.capture_end(device=model.device)
+                    graph = None
+                    raise
+            except Exception:
+                # Fall back to direct execution for remaining iterations
+                self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
+                # Disable further graph attempts
+                self._iter_graph_key = None
+                for remaining in range(iter_num + 1, self.iterations):
+                    self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, remaining)
+                return
+
+            if is_even:
+                self._iter_graph_even = graph
+            else:
+                self._iter_graph_odd = graph
+
     @override
     def step(
         self,
@@ -1395,9 +1473,7 @@ class SolverVBD(SolverBase):
                 has_rigid_contacts = int(contacts.rigid_contact_count.numpy()[0]) > 0
         effective_contacts = contacts if (has_soft_contacts or has_rigid_contacts) else None
 
-        for iter_num in range(self.iterations):
-            self._solve_rigid_body_iteration(state_in, state_out, control, effective_contacts, dt)
-            self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
+        self._run_iterations(state_in, state_out, control, effective_contacts, dt)
 
         # Copy final particle positions to output state (moved from per-iteration to once)
         if self.model.particle_count:
