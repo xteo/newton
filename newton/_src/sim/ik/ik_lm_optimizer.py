@@ -584,7 +584,7 @@ class IKOptimizerLM:
         residuals_3d_view = ctx_curr.residuals.reshape((self.n_batch, self.n_residuals, 1))
 
 
-        self.dq_dof.zero_()
+        # dq_dof is fully overwritten by _solve_tiled (tile_store)
         self._solve_tiled(
             ctx_curr.jacobian_out, residuals_3d_view, self.lambda_values, self.dq_dof, self.pred_reduction
         )
