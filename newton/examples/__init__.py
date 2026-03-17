@@ -23,7 +23,6 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.tests.unittest_utils import find_nan_members
 
 
 def get_source_directory() -> str:
@@ -311,6 +310,8 @@ def run(example, args):
             )
 
     if perform_test:
+        from newton.tests.unittest_utils import find_nan_members  # noqa: PLC0415
+
         # generic tests for finiteness of Newton objects
         if hasattr(example, "state_0"):
             nan_members = find_nan_members(example.state_0)
