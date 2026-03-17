@@ -15,7 +15,6 @@
 
 from .articulation import eval_fk, eval_ik, eval_jacobian, eval_mass_matrix
 from .builder import ModelBuilder
-from .collide import CollisionPipeline
 from .contacts import Contacts
 from .control import Control
 from .enums import (
@@ -26,6 +25,24 @@ from .enums import (
 )
 from .model import Model
 from .state import State
+
+# CollisionPipeline is lazy-loaded: its module (collide.py) transitively imports
+# heavy geometry modules (narrow_phase → contact_reduction_global ~140ms,
+# sdf_texture ~27ms, etc.) that are only needed when collision detection runs.
+_LAZY_SIM_ATTRS = {"CollisionPipeline": (".collide", "CollisionPipeline")}
+
+
+def __getattr__(name: str):  # noqa: N807
+    if name in _LAZY_SIM_ATTRS:
+        import importlib  # noqa: PLC0415
+
+        module_path, attr_name = _LAZY_SIM_ATTRS[name]
+        module = importlib.import_module(module_path, __name__)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "BodyFlags",

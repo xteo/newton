@@ -60,7 +60,6 @@ __all__ += [
 # ==================================================================================
 from ._src.sim import (  # noqa: E402
     BodyFlags,
-    CollisionPipeline,
     Contacts,
     Control,
     EqType,
@@ -95,19 +94,27 @@ __all__ += [
 # ==================================================================================
 # submodule APIs
 # ==================================================================================
-from . import geometry, ik, math, solvers, utils  # noqa: E402
+from . import ik, math, solvers, utils  # noqa: E402
 
-# Lazy-load submodules not needed for core simulation
-_LAZY_SUBMODULES = {"selection", "sensors", "usd", "viewer"}
+# Lazy-load submodules not needed for core simulation.
+# ``geometry`` is deferred because newton/geometry.py eagerly imports
+# narrow_phase and sdf_hydroelastic (~200 ms of transitive module loads)
+# that are only needed when collision detection runs.
+_LAZY_SUBMODULES = {"geometry", "selection", "sensors", "usd", "viewer"}
 
 
 def __getattr__(name: str):
     if name in _LAZY_SUBMODULES:
         import importlib  # noqa: PLC0415
 
-        module = importlib.import_module(f".\{name}", __name__)
+        module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
+    if name == "CollisionPipeline":
+        from ._src.sim.collide import CollisionPipeline  # noqa: PLC0415
+
+        globals()[name] = CollisionPipeline
+        return CollisionPipeline
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ += [
