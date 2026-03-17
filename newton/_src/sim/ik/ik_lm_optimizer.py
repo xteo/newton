@@ -243,22 +243,13 @@ class IKOptimizerLM:
             self.sync_events = [None] * len(self.objectives)
 
     def _parallel_for_objectives(self, fn, *extra):
-        """Run <fn(obj, offset, *extra)> across objectives on parallel CUDA streams."""
-        if self.device.is_cuda:
-            main = wp.get_stream(self.device)
-            init_evt = main.record_event()
-            for obj, offset, obj_stream, sync_event in zip(
-                self.objectives, self.residual_offsets, self.objective_streams, self.sync_events, strict=False
-            ):
-                obj_stream.wait_event(init_evt)
-                with wp.ScopedStream(obj_stream):
-                    fn(obj, offset, *extra)
-                obj_stream.record_event(sync_event)
-            for sync_event in self.sync_events:
-                main.wait_event(sync_event)
-        else:
-            for obj, offset in zip(self.objectives, self.residual_offsets, strict=False):
-                fn(obj, offset, *extra)
+        """Run <fn(obj, offset, *extra)> across objectives sequentially on main stream.
+
+        Parallel streams were removed because for small numbers of objectives (e.g. 3),
+        the event record/wait overhead exceeds the benefit of parallel execution.
+        """
+        for obj, offset in zip(self.objectives, self.residual_offsets, strict=False):
+            fn(obj, offset, *extra)
 
     def _alloc_solver_buffers(self, grad: bool) -> None:
         device = self.device
@@ -490,8 +481,29 @@ class IKOptimizerLM:
         joint_q = joint_q_out
 
         self.lambda_values.fill_(self.lambda_initial)
-        for i in range(iterations):
-            self._step(joint_q, step_size=step_size, iteration=i)
+
+        # Iteration 0 has extra initial residuals + costs computation
+        self._step(joint_q, step_size=step_size, iteration=0)
+
+        if iterations <= 1:
+            return
+
+        # Capture iterations 1+ as a CUDA graph (same kernel sequence each time)
+        if self.device.is_cuda and not hasattr(self, "_iter_graph"):
+            wp.capture_begin(device=self.device)
+            try:
+                self._step(joint_q, step_size=step_size, iteration=1)
+                self._iter_graph = wp.capture_end(device=self.device)
+            except Exception:
+                wp.capture_end(device=self.device)
+                self._iter_graph = None
+
+        if self.device.is_cuda and self._iter_graph is not None:
+            for _ in range(iterations - 1):
+                wp.capture_launch(self._iter_graph)
+        else:
+            for i in range(1, iterations):
+                self._step(joint_q, step_size=step_size, iteration=i)
 
     def _compute_residuals(self, joint_q, output_residuals=None):
         buffer = output_residuals or self.residuals
