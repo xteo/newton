@@ -1815,7 +1815,7 @@ class SolverVBD(SolverBase):
                     device=self.device,
                 )
 
-            if self.particle_enable_self_contact:
+            if self.particle_enable_self_contact and iter_num % 2 == 0:
                 wp.launch(
                     kernel=accumulate_self_contact_force_and_hessian,
                     dim=self.particle_self_contact_evaluation_kernel_launch_size,
