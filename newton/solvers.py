@@ -411,22 +411,38 @@ See the `DiffSim examples on GitHub`_ for the current reference workflows.
 .. |no| unicode:: U+274C
 """
 
-# solver types
-from ._src.solvers import (
-    SolverBase,
-    SolverFeatherstone,
-    SolverImplicitMPM,
-    SolverKamino,
-    SolverMuJoCo,
-    SolverSemiImplicit,
-    SolverStyle3D,
-    SolverVBD,
-    SolverXPBD,
-    style3d,
-)
-
-# solver flags
+# Eagerly import lightweight base types
+from ._src.solvers import SolverBase
 from ._src.solvers.flags import SolverNotifyFlags
+
+# Lazy-load solver implementations on first access
+_LAZY_IMPORTS = {
+    "SolverFeatherstone": ("._src.solvers.featherstone", "SolverFeatherstone"),
+    "SolverImplicitMPM": ("._src.solvers.implicit_mpm", "SolverImplicitMPM"),
+    "SolverKamino": ("._src.solvers.kamino", "SolverKamino"),
+    "SolverMuJoCo": ("._src.solvers.mujoco", "SolverMuJoCo"),
+    "SolverSemiImplicit": ("._src.solvers.semi_implicit", "SolverSemiImplicit"),
+    "SolverStyle3D": ("._src.solvers.style3d.solver_style3d", "SolverStyle3D"),
+    "SolverVBD": ("._src.solvers.vbd", "SolverVBD"),
+    "SolverXPBD": ("._src.solvers.xpbd", "SolverXPBD"),
+    "style3d": ("._src.solvers.style3d", None),
+}
+
+
+def __getattr__(name):
+    if name in _LAZY_IMPORTS:
+        import importlib
+
+        module_path, attr_name = _LAZY_IMPORTS[name]
+        module = importlib.import_module(module_path, "newton")
+        if attr_name is not None:
+            obj = getattr(module, attr_name)
+        else:
+            obj = module
+        globals()[name] = obj
+        return obj
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "SolverBase",
