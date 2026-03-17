@@ -293,9 +293,8 @@ class SolverVBD(SolverBase):
         self.friction_epsilon = friction_epsilon
 
         # CUDA graph caching for iteration loops
-        self._iter_graph_even = None  # graph for even iterations (with self-contact)
-        self._iter_graph_odd = None   # graph for odd iterations (without self-contact)
-        self._iter_graph_key = None   # (state_in_id, contacts_id, has_soft, has_rigid) for invalidation
+        self._iter_graph_block = None  # single graph for all iterations 1-(N-1)
+        self._iter_graph_key = None   # (state_in_id, contacts_id) for invalidation
 
         # Rigid integration mode: when True, rigid bodies are integrated by an external
         # solver (one-way coupling). SolverVBD will not move rigid bodies, but can still
@@ -1372,57 +1371,47 @@ class SolverVBD(SolverBase):
                 self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
             return
 
-        # Check if cached graphs are valid (same state/contact pointers)
+        # Check if cached graph is valid (same state/contact pointers)
         graph_key = (
             id(state_in),
             id(effective_contacts),
-            effective_contacts is not None,
         )
 
         if self._iter_graph_key != graph_key:
-            self._iter_graph_even = None
-            self._iter_graph_odd = None
+            self._iter_graph_block = None
             self._iter_graph_key = graph_key
 
-        # Iteration 0: always direct (has collision detection)
+        # Iteration 0: always direct (has collision detection side effects)
         self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, 0)
 
-        # Iterations 1+: try graph capture/replay
-        for iter_num in range(1, self.iterations):
-            is_even = (iter_num % 2 == 0)
+        if self.iterations <= 1:
+            return
 
-            if is_even:
-                if self._iter_graph_even is not None:
-                    wp.capture_launch(self._iter_graph_even)
-                    continue
-            else:
-                if self._iter_graph_odd is not None:
-                    wp.capture_launch(self._iter_graph_odd)
-                    continue
+        # Iterations 1-(N-1): capture ALL as a single graph block.
+        # Even/odd iterations differ (self-contact on evens only) but the
+        # full alternating sequence is deterministic and captured once.
+        if self._iter_graph_block is not None:
+            wp.capture_launch(self._iter_graph_block)
+            return
 
-            # Capture on first encounter of this pattern
+        try:
+            wp.capture_begin(device=model.device)
             try:
-                wp.capture_begin(device=model.device)
-                try:
+                for iter_num in range(1, self.iterations):
                     self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
-                    graph = wp.capture_end(device=model.device)
-                except Exception:
-                    wp.capture_end(device=model.device)
-                    graph = None
-                    raise
+                graph = wp.capture_end(device=model.device)
             except Exception:
-                # Fall back to direct execution for remaining iterations
+                wp.capture_end(device=model.device)
+                graph = None
+                raise
+        except Exception:
+            # Fall back to direct execution
+            for iter_num in range(1, self.iterations):
                 self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
-                # Disable further graph attempts
-                self._iter_graph_key = None
-                for remaining in range(iter_num + 1, self.iterations):
-                    self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, remaining)
-                return
+            self._iter_graph_key = None
+            return
 
-            if is_even:
-                self._iter_graph_even = graph
-            else:
-                self._iter_graph_odd = graph
+        self._iter_graph_block = graph
 
     @override
     def step(
