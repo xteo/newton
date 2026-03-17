@@ -317,7 +317,7 @@ class SolverStyle3D(SolverBase):
                 self.inv_A_diags,
                 self.dx,
                 self.linear_iterations,
-                None if self.collision is None else self.collision.hessian_multiply,
+                additional_diag=self.collision.contact_hessian_diags if self.collision is not None else None,
             )
 
             if self.collision is not None:

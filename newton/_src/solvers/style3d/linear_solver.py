@@ -147,6 +147,49 @@ wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array(dtype=wp.mat33)})
 
 
 @wp.kernel
+def ell_mat_vec_mul_add_diag_kernel(
+    M_non_diag: SparseMatrixELL,
+    M_diag: wp.array(dtype=Any),
+    x: wp.array(dtype=wp.vec3),
+    additional_diag: wp.array(dtype=wp.mat33),
+    # outputs
+    Mx: wp.array(dtype=wp.vec3),
+):
+    """Fused sparse matvec + additional diagonal multiply: Mx = (M_diag + additional_diag) * x + M_non_diag * x"""
+    tid = wp.tid()
+    result = M_diag[tid] * x[tid] + additional_diag[tid] * x[tid]
+    result += ell_mat_vec_mul(M_non_diag.num_nz, M_non_diag.nz_ell, x, tid)
+    Mx[tid] = result
+
+
+# Forward-declare instances of the generic kernel to support graph capture on CUDA <12.3 drivers
+wp.overload(ell_mat_vec_mul_add_diag_kernel, {"M_diag": wp.array(dtype=wp.float32)})
+wp.overload(ell_mat_vec_mul_add_diag_kernel, {"M_diag": wp.array(dtype=wp.mat33)})
+
+
+@wp.kernel
+def eval_residual_kernel_with_additional_diag(
+    A_non_diag: SparseMatrixELL,
+    A_diag: wp.array(dtype=Any),
+    x: wp.array(dtype=wp.vec3),
+    b: wp.array(dtype=wp.vec3),
+    additional_diag: wp.array(dtype=wp.mat33),
+    # outputs
+    r: wp.array(dtype=wp.vec3),
+):
+    """Fused residual with additional diagonal: r = b - (A_diag + additional_diag) * x - A_non_diag * x"""
+    tid = wp.tid()
+    Ax = A_diag[tid] * x[tid] + additional_diag[tid] * x[tid]
+    Ax += ell_mat_vec_mul(A_non_diag.num_nz, A_non_diag.nz_ell, x, tid)
+    r[tid] = b[tid] - Ax
+
+
+# Forward-declare instances of the generic kernel to support graph capture on CUDA <12.3 drivers
+wp.overload(eval_residual_kernel_with_additional_diag, {"A_diag": wp.array(dtype=wp.float32)})
+wp.overload(eval_residual_kernel_with_additional_diag, {"A_diag": wp.array(dtype=wp.mat33)})
+
+
+@wp.kernel
 def update_cg_direction_kernel(
     iter: int,
     z: wp.array(dtype=wp.vec3),
@@ -278,10 +321,19 @@ class PcgSolver:
         b: wp.array(dtype=wp.vec3),
         x: wp.array(dtype=wp.vec3) = None,  # Pass `None` if x[:] == 0.0
         additional_Ax: wp.array(dtype=wp.vec3) = None,  # Pass `None` if additional_Ax[:] == 0.0
+        additional_diag: wp.array(dtype=wp.mat33) = None,  # Fused diagonal (avoids extra kernel)
     ):
         """Update residual: r = b - A * x"""
         if x is None:
             self.r.assign(b)
+        elif additional_diag is not None:
+            wp.launch(
+                eval_residual_kernel_with_additional_diag,
+                dim=self.dim,
+                inputs=[A_non_diag, A_diag, x, b, additional_diag],
+                outputs=[self.r],
+                device=self.device,
+            )
         elif additional_Ax is None:
             wp.launch(
                 eval_residual_kernel,
@@ -319,8 +371,17 @@ class PcgSolver:
         A_non_diag: SparseMatrixELL,
         A_diag: wp.array(dtype=Any),
         additional_Ap: wp.array(dtype=wp.vec3) = None,
+        additional_diag: wp.array(dtype=wp.mat33) = None,
     ):
-        if additional_Ap is None:
+        if additional_diag is not None:
+            wp.launch(
+                ell_mat_vec_mul_add_diag_kernel,
+                dim=self.dim,
+                inputs=[A_non_diag, A_diag, self.p, additional_diag],
+                outputs=[self.Ap],
+                device=self.device,
+            )
+        elif additional_Ap is None:
             wp.launch(
                 ell_mat_vec_mul_kernel,
                 dim=self.dim,
@@ -359,6 +420,7 @@ class PcgSolver:
         x1: wp.array(dtype=wp.vec3),
         iterations: int,
         additional_multiplier: Callable | None = None,
+        additional_diag: wp.array | None = None,
     ):
         # Prevent out-of-bounds in rTz/pTAp when iterations > maxIter.
         iterations = wp.min(iterations, self.maxIter)
@@ -368,7 +430,13 @@ class PcgSolver:
         else:
             x1.assign(x0)
 
-        if additional_multiplier is None:
+        # Use fused diagonal path when available (avoids extra kernel launch per iteration)
+        if additional_diag is not None:
+            if x0 is not None:
+                self.step1_update_r(A_non_diag, A_diag, b, x0, additional_diag=additional_diag)
+            else:
+                self.step1_update_r(A_non_diag, A_diag, b, x0)
+        elif additional_multiplier is None:
             self.step1_update_r(A_non_diag, A_diag, b, x0)
         else:
             additional_Ax = additional_multiplier(x0) if x0 is not None else None
@@ -379,7 +447,9 @@ class PcgSolver:
             self.step3_update_rTz(iter)
             self.step4_update_p(iter)
 
-            if additional_multiplier is None:
+            if additional_diag is not None:
+                self.step5_update_Ap(A_non_diag, A_diag, additional_diag=additional_diag)
+            elif additional_multiplier is None:
                 self.step5_update_Ap(A_non_diag, A_diag)
             else:
                 additional_Ap = additional_multiplier(self.p)
