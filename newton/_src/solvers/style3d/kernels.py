@@ -262,6 +262,25 @@ def nonlinear_step_kernel(
 
 
 @wp.kernel
+def nonlinear_step_and_init_rhs_kernel(
+    dt: float,
+    x_in: wp.array(dtype=wp.vec3),
+    x_inertia: wp.array(dtype=wp.vec3),
+    particle_masses: wp.array(dtype=float),
+    # outputs
+    x_out: wp.array(dtype=wp.vec3),
+    dx: wp.array(dtype=wp.vec3),
+    rhs: wp.array(dtype=wp.vec3),
+):
+    tid = wp.tid()
+    new_x = x_in[tid] + dx[tid]
+    x_out[tid] = new_x
+    x_in[tid] = new_x
+    dx[tid] = wp.vec3(0.0)
+    rhs[tid] = (x_inertia[tid] - new_x) * particle_masses[tid] / (dt * dt)
+
+
+@wp.kernel
 def update_velocity(
     dt: float,
     prev_pos: wp.array(dtype=wp.vec3),

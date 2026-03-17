@@ -29,6 +29,7 @@ from .kernels import (
     eval_stretch_kernel,
     init_rhs_kernel,
     init_step_kernel,
+    nonlinear_step_and_init_rhs_kernel,
     nonlinear_step_kernel,
     prepare_jacobi_preconditioner_kernel,
     prepare_jacobi_preconditioner_no_contact_hessian_kernel,
@@ -220,19 +221,23 @@ class SolverStyle3D(SolverBase):
                 device=self.device,
             )
 
+        last_iter = self.nonlinear_iterations - 1
         for _iter in range(self.nonlinear_iterations):
-            wp.launch(
-                init_rhs_kernel,
-                dim=self.model.particle_count,
-                inputs=[
-                    dt,
-                    state_in.particle_q,
-                    self.x_inertia,
-                    self.model.particle_mass,
-                ],
-                outputs=[self.rhs],
-                device=self.device,
-            )
+            # For iterations after the first, init_rhs was fused into the
+            # previous iteration's nonlinear_step_and_init_rhs_kernel.
+            if _iter == 0:
+                wp.launch(
+                    init_rhs_kernel,
+                    dim=self.model.particle_count,
+                    inputs=[
+                        dt,
+                        state_in.particle_q,
+                        self.x_inertia,
+                        self.model.particle_mass,
+                    ],
+                    outputs=[self.rhs],
+                    device=self.device,
+                )
 
             wp.launch(
                 eval_stretch_kernel,
@@ -323,13 +328,29 @@ class SolverStyle3D(SolverBase):
             if self.collision is not None:
                 self.collision.linear_iteration_end(self.dx)
 
-            wp.launch(
-                nonlinear_step_kernel,
-                dim=self.model.particle_count,
-                inputs=[state_in.particle_q],
-                outputs=[state_out.particle_q, self.dx],
-                device=self.device,
-            )
+            if _iter < last_iter:
+                # Fused: nonlinear step + init_rhs for next iteration
+                wp.launch(
+                    nonlinear_step_and_init_rhs_kernel,
+                    dim=self.model.particle_count,
+                    inputs=[
+                        dt,
+                        state_in.particle_q,
+                        self.x_inertia,
+                        self.model.particle_mass,
+                    ],
+                    outputs=[state_out.particle_q, self.dx, self.rhs],
+                    device=self.device,
+                )
+            else:
+                # Last iteration: just do the nonlinear step
+                wp.launch(
+                    nonlinear_step_kernel,
+                    dim=self.model.particle_count,
+                    inputs=[state_in.particle_q],
+                    outputs=[state_out.particle_q, self.dx],
+                    device=self.device,
+                )
 
         wp.launch(
             kernel=update_velocity,
