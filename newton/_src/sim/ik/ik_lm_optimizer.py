@@ -81,6 +81,43 @@ def _accept_and_update_lm_state(
         lambda_values[row] = wp.clamp(new_lambda, lambda_min, lambda_max)
 
 
+@wp.kernel
+def _cost_accept_update_fused(
+    residuals_proposed: wp.array2d(dtype=wp.float32),
+    num_residuals: int,
+    cost_curr: wp.array1d(dtype=wp.float32),
+    pred_red: wp.array1d(dtype=wp.float32),
+    rho_min: float,
+    joint_q_proposed: wp.array2d(dtype=wp.float32),
+    n_coords: int,
+    lambda_factor: float,
+    lambda_min: float,
+    lambda_max: float,
+    joint_q_current: wp.array2d(dtype=wp.float32),
+    residuals_current: wp.array2d(dtype=wp.float32),
+    costs: wp.array1d(dtype=wp.float32),
+    lambda_values: wp.array1d(dtype=wp.float32),
+):
+    """Fused: compute_costs(proposed) + accept_reject + update_lm_state."""
+    row = wp.tid()
+    cost_prop = float(0.0)
+    for i in range(num_residuals):
+        r = residuals_proposed[row, i]
+        cost_prop += r * r
+    rho = (cost_curr[row] - cost_prop) / (pred_red[row] + 1.0e-8)
+    accepted = rho >= rho_min
+    if accepted:
+        for i in range(n_coords):
+            joint_q_current[row, i] = joint_q_proposed[row, i]
+        for i in range(num_residuals):
+            residuals_current[row, i] = residuals_proposed[row, i]
+        costs[row] = cost_prop
+        lambda_values[row] = lambda_values[row] / lambda_factor
+    else:
+        new_lambda = lambda_values[row] * lambda_factor
+        lambda_values[row] = wp.clamp(new_lambda, lambda_min, lambda_max)
+
+
 class IKOptimizerLM:
     """
     Modular inverse-kinematics solver.
@@ -533,13 +570,13 @@ class IKOptimizerLM:
             else:
                 self._residuals_analytic(ctx_curr)
 
-        wp.launch(
-            compute_costs,
-            dim=self.n_batch,
-            inputs=[ctx_curr.residuals, self.n_residuals],
-            outputs=[self.costs],
-            device=self.device,
-        )
+            wp.launch(
+                compute_costs,
+                dim=self.n_batch,
+                inputs=[ctx_curr.residuals, self.n_residuals],
+                outputs=[self.costs],
+                device=self.device,
+            )
 
         self._jacobian_at(ctx_curr)
 
@@ -567,26 +604,16 @@ class IKOptimizerLM:
             self._residuals_analytic(ctx_prop)
 
         wp.launch(
-            compute_costs,
-            dim=self.n_batch,
-            inputs=[self.residuals_proposed, self.n_residuals],
-            outputs=[self.costs_proposed],
-            device=self.device,
-        )
-
-        wp.launch(
-            _accept_and_update_lm_state,
+            _cost_accept_update_fused,
             dim=self.n_batch,
             inputs=[
+                self.residuals_proposed,
+                self.n_residuals,
                 self.costs,
-                self.costs_proposed,
                 self.pred_reduction,
                 self.rho_min,
                 self.joint_q_proposed,
-                self.residuals_proposed,
-                self.costs_proposed,
                 self.n_coords,
-                self.n_residuals,
                 self.lambda_factor,
                 self.lambda_min,
                 self.lambda_max,
