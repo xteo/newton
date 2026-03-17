@@ -1399,6 +1399,10 @@ class SolverVBD(SolverBase):
             self._solve_rigid_body_iteration(state_in, state_out, control, effective_contacts, dt)
             self._solve_particle_iteration(state_in, state_out, effective_contacts, dt, iter_num)
 
+        # Copy final particle positions to output state (moved from per-iteration to once)
+        if self.model.particle_count:
+            wp.copy(state_out.particle_q, state_in.particle_q)
+
         self._finalize_rigid_bodies(state_out, dt)
         self._finalize_particles(state_out, dt)
 
@@ -1908,8 +1912,6 @@ class SolverVBD(SolverBase):
 
         # Apply penetration-free truncation once after all color groups
         self._penetration_free_truncation(state_in.particle_q)
-
-        wp.copy(state_out.particle_q, state_in.particle_q)
 
     def _solve_rigid_body_iteration(
         self, state_in: State, state_out: State, control: Control, contacts: Contacts | None, dt: float
