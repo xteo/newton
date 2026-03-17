@@ -456,7 +456,6 @@ class IKOptimizerLM:
         if not accumulate:
             ctx.jacobian_out.zero_()
 
-        ctx.fk_qd_zero.zero_()
         self._compute_motion_subspace(
             body_q=ctx.fk_body_q,
             joint_S_s_out=ctx.motion_subspace,
