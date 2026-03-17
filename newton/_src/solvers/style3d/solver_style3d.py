@@ -164,67 +164,28 @@ class SolverStyle3D(SolverBase):
         self.drag_index = wp.array([-1], dtype=int, device=self.device)
         self.drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
 
-    @override
-    def step(self, state_in: State, state_out: State, control: Control, contacts: Contacts, dt: float) -> None:
-        """Advance the Style3D solver by one time step.
+        # CUDA graph capture state for the non-linear solve loop
+        self._nonlinear_graph = None
+        self._graph_warmup_done = False
+        self._graph_state_ptrs = None
 
-        The solver performs non-linear projective dynamics iterations with
-        optional collision handling. During the solve, positions in
-        ``state_in`` are updated in-place to the current iterate; the final
-        positions and velocities are written to ``state_out``.
+    def _run_nonlinear_loop(
+        self,
+        state_in: State,
+        state_out: State,
+        contacts: Contacts,
+        dt: float,
+        use_pcg_graph: bool = True,
+    ) -> None:
+        """Execute the non-linear projective dynamics iteration loop.
 
         Args:
-            state_in: Input :class:`newton.State` (positions updated in-place).
-            state_out: Output :class:`newton.State` with the final state.
-            control: :class:`newton.Control` input (currently unused).
-            contacts: :class:`newton.Contacts` used for collision response.
-            dt: Time step in seconds.
+            use_pcg_graph: When False, the PCG solver skips its own internal
+                graph capture.  Set to False when this loop is being recorded
+                into an outer CUDA graph.
         """
-        if self.collision is not None:
-            self.collision.frame_begin(state_in.particle_q, state_in.particle_qd, dt)
-
-        wp.launch(
-            kernel=init_step_kernel,
-            dim=self.model.particle_count,
-            inputs=[
-                dt,
-                self.model.gravity,
-                self.model.particle_world,
-                state_in.particle_f,
-                state_in.particle_qd,
-                state_in.particle_q,
-                self.x_prev,
-                self.pd_diags,
-                self.model.particle_mass,
-                self.model.particle_flags,
-            ],
-            outputs=[
-                self.x_inertia,
-                self.static_A_diags,
-                self.dx,
-            ],
-            device=self.device,
-        )
-
-        if self.enable_mouse_dragging:
-            wp.launch(
-                accumulate_dragging_pd_diag_kernel,
-                dim=1,
-                inputs=[
-                    self.drag_spring_stiff,
-                    self.drag_index,
-                    self.drag_bary_coord,
-                    self.model.tri_indices,
-                    self.model.particle_flags,
-                ],
-                outputs=[self.static_A_diags],
-                device=self.device,
-            )
-
         last_iter = self.nonlinear_iterations - 1
         for _iter in range(self.nonlinear_iterations):
-            # For iterations after the first, init_rhs was fused into the
-            # previous iteration's nonlinear_step_and_init_rhs_kernel.
             if _iter == 0:
                 wp.launch(
                     init_rhs_kernel,
@@ -323,13 +284,13 @@ class SolverStyle3D(SolverBase):
                 self.dx,
                 self.linear_iterations,
                 additional_diag=self.collision.contact_hessian_diags if self.collision is not None else None,
+                use_graph=use_pcg_graph,
             )
 
             if self.collision is not None:
                 self.collision.linear_iteration_end(self.dx)
 
             if _iter < last_iter:
-                # Fused: nonlinear step + init_rhs for next iteration
                 wp.launch(
                     nonlinear_step_and_init_rhs_kernel,
                     dim=self.model.particle_count,
@@ -343,7 +304,6 @@ class SolverStyle3D(SolverBase):
                     device=self.device,
                 )
             else:
-                # Last iteration: just do the nonlinear step
                 wp.launch(
                     nonlinear_step_kernel,
                     dim=self.model.particle_count,
@@ -359,6 +319,92 @@ class SolverStyle3D(SolverBase):
             outputs=[state_out.particle_qd],
             device=self.device,
         )
+
+    @override
+    def step(self, state_in: State, state_out: State, control: Control, contacts: Contacts, dt: float) -> None:
+        """Advance the Style3D solver by one time step.
+
+        The solver performs non-linear projective dynamics iterations with
+        optional collision handling. During the solve, positions in
+        ``state_in`` are updated in-place to the current iterate; the final
+        positions and velocities are written to ``state_out``.
+
+        Args:
+            state_in: Input :class:`newton.State` (positions updated in-place).
+            state_out: Output :class:`newton.State` with the final state.
+            control: :class:`newton.Control` input (currently unused).
+            contacts: :class:`newton.Contacts` used for collision response.
+            dt: Time step in seconds.
+        """
+        if self.collision is not None:
+            self.collision.frame_begin(state_in.particle_q, state_in.particle_qd, dt)
+
+        wp.launch(
+            kernel=init_step_kernel,
+            dim=self.model.particle_count,
+            inputs=[
+                dt,
+                self.model.gravity,
+                self.model.particle_world,
+                state_in.particle_f,
+                state_in.particle_qd,
+                state_in.particle_q,
+                self.x_prev,
+                self.pd_diags,
+                self.model.particle_mass,
+                self.model.particle_flags,
+            ],
+            outputs=[
+                self.x_inertia,
+                self.static_A_diags,
+                self.dx,
+            ],
+            device=self.device,
+        )
+
+        if self.enable_mouse_dragging:
+            wp.launch(
+                accumulate_dragging_pd_diag_kernel,
+                dim=1,
+                inputs=[
+                    self.drag_spring_stiff,
+                    self.drag_index,
+                    self.drag_bary_coord,
+                    self.model.tri_indices,
+                    self.model.particle_flags,
+                ],
+                outputs=[self.static_A_diags],
+                device=self.device,
+            )
+
+        can_graph = (
+            self.device.is_cuda
+            and wp.is_mempool_enabled(self.device)
+            and not self.enable_mouse_dragging
+        )
+
+        if can_graph:
+            cur_ptrs = (id(state_in.particle_q), id(state_out.particle_q))
+            if self._nonlinear_graph is not None and self._graph_state_ptrs == cur_ptrs:
+                wp.capture_launch(self._nonlinear_graph)
+            elif not self._graph_warmup_done:
+                self._run_nonlinear_loop(state_in, state_out, contacts, dt)
+                self._graph_warmup_done = True
+            else:
+                try:
+                    wp.capture_begin(device=self.device)
+                    self._run_nonlinear_loop(
+                        state_in, state_out, contacts, dt, use_pcg_graph=False,
+                    )
+                    self._nonlinear_graph = wp.capture_end(device=self.device)
+                    self._graph_state_ptrs = cur_ptrs
+                except Exception:
+                    wp.capture_end(device=self.device)
+                    self._nonlinear_graph = None
+                    self._graph_state_ptrs = None
+                    self._run_nonlinear_loop(state_in, state_out, contacts, dt)
+        else:
+            self._run_nonlinear_loop(state_in, state_out, contacts, dt)
 
         if self.collision is not None:
             self.collision.frame_end(state_out.particle_q, state_out.particle_qd, dt)

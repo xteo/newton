@@ -435,6 +435,7 @@ class PcgSolver:
         iterations: int,
         additional_multiplier: Callable | None = None,
         additional_diag: wp.array | None = None,
+        use_graph: bool = True,
     ):
         # Prevent out-of-bounds in rTz/pTAp when iterations > maxIter.
         iterations = wp.min(iterations, self.maxIter)
@@ -457,7 +458,7 @@ class PcgSolver:
             self.step1_update_r(A_non_diag, A_diag, b, x0, additional_Ax)
 
         # Use CUDA graph capture for the iteration loop when no callable multiplier
-        if additional_multiplier is None and self.device.is_cuda:
+        if use_graph and additional_multiplier is None and self.device.is_cuda:
             has_diag = additional_diag is not None
             key = (has_diag, iterations)
             if key not in self._graphs:
