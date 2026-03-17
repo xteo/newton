@@ -313,6 +313,7 @@ class PcgSolver:
         self.Ap = wp.array(shape=dim, dtype=wp.vec3, device=device)
         self.pTAp = wp.array(shape=maxIter, dtype=float, device=device)
         self.rTz = wp.array(shape=maxIter, dtype=float, device=device)
+        self._graphs: dict = {}  # CUDA graph cache: (has_additional_diag, iterations) -> graph
 
     def step1_update_r(
         self,
@@ -410,6 +411,19 @@ class PcgSolver:
             device=self.device,
         )
 
+    def _run_pcg_loop(self, A_non_diag, A_diag, inv_M, x1, iterations, additional_diag):
+        """Execute the PCG iteration loop (steps 2-7 for each iteration)."""
+        for iter in range(iterations):
+            self.step2_update_z(inv_M)
+            self.step3_update_rTz(iter)
+            self.step4_update_p(iter)
+            if additional_diag is not None:
+                self.step5_update_Ap(A_non_diag, A_diag, additional_diag=additional_diag)
+            else:
+                self.step5_update_Ap(A_non_diag, A_diag)
+            self.step6_update_pTAp(iter)
+            self.step7_update_x_r(x1, iter)
+
     def solve(
         self,
         A_non_diag: SparseMatrixELL,
@@ -442,21 +456,21 @@ class PcgSolver:
             additional_Ax = additional_multiplier(x0) if x0 is not None else None
             self.step1_update_r(A_non_diag, A_diag, b, x0, additional_Ax)
 
-        for iter in range(iterations):
-            self.step2_update_z(inv_M)
-            self.step3_update_rTz(iter)
-            self.step4_update_p(iter)
-
-            if additional_diag is not None:
-                self.step5_update_Ap(A_non_diag, A_diag, additional_diag=additional_diag)
-            elif additional_multiplier is None:
-                self.step5_update_Ap(A_non_diag, A_diag)
-            else:
-                additional_Ap = additional_multiplier(self.p)
-                self.step5_update_Ap(A_non_diag, A_diag, additional_Ap)
-
-            self.step6_update_pTAp(iter)
-            self.step7_update_x_r(x1, iter)
+        # Use CUDA graph capture for the iteration loop when no callable multiplier
+        if additional_multiplier is None and self.device.is_cuda:
+            has_diag = additional_diag is not None
+            key = (has_diag, iterations)
+            if key not in self._graphs:
+                wp.capture_begin(device=self.device)
+                try:
+                    self._run_pcg_loop(A_non_diag, A_diag, inv_M, x1, iterations, additional_diag)
+                    self._graphs[key] = wp.capture_end(device=self.device)
+                except Exception:
+                    wp.capture_end(device=self.device)
+                    raise
+            wp.capture_launch(self._graphs[key])
+        else:
+            self._run_pcg_loop(A_non_diag, A_diag, inv_M, x1, iterations, additional_diag)
 
 
 if __name__ == "__main__":
